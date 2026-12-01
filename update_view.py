@@ -3,10 +3,13 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from cryptography.exceptions import InvalidSignature
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QMessageBox
 
@@ -30,21 +33,52 @@ class UpdateView:
         return bool(sys.platform == "win32" and getattr(sys, "frozen", False)
                     and UPDATE_PUBLIC_KEY and (Path(sys.executable).parent / "Updater.exe").is_file())
 
-    async def _check_updates(self):
+    def _on_update_button(self):
+        if self._update is not None:
+            self._offer_update()
+        else:
+            asyncio.create_task(self._check_updates(manual=True))
+
+    async def _check_updates(self, *, manual=False):
         if self._update_checking or self._update_busy or not self._updates_enabled():
             return
         self._update_checking = True
+        self.update_button.setEnabled(False)
         try:
             update = await asyncio.to_thread(update_service.check_update, APP_VERSION, UPDATE_PUBLIC_KEY)
             self._update = update
-            self.update_button.setVisible(update is not None)
             if update:
                 self.update_button.setText("↑ Güncelleme: v" + update.version)
-        except Exception:
-            # Offline, malformed or untrusted release: do not interrupt Telegram.
-            pass
+                self.update_button.setToolTip("Sürüm notlarını ve kurulum seçeneklerini göster")
+            else:
+                self.update_button.setText("Güncellemeyi denetle")
+                self.update_button.setToolTip(f"v{APP_VERSION} güncel")
+                if manual:
+                    self.statusBar().showMessage(f"v{APP_VERSION} güncel.", 7000)
+        except Exception as error:
+            message = self._update_check_error(error)
+            if self._update is None:
+                self.update_button.setText("Denetim başarısız · Tekrar dene")
+                self.update_button.setToolTip(message)
+            if manual:
+                self.statusBar().showMessage(message, 10000)
         finally:
             self._update_checking = False
+            self.update_button.setEnabled(True)
+
+    @staticmethod
+    def _update_check_error(error):
+        if isinstance(error, InvalidSignature):
+            return "Güncellemenin imzası doğrulanamadı."
+        if isinstance(error, HTTPError):
+            return f"GitHub güncelleme isteğine HTTP {error.code} ile yanıt verdi."
+        if isinstance(error, URLError):
+            if isinstance(error.reason, ssl.SSLCertVerificationError):
+                return "GitHub bağlantısının TLS sertifikası doğrulanamadı."
+            return "GitHub'a bağlanılamadı. Bağlantınızı kontrol edip tekrar deneyin."
+        if isinstance(error, TimeoutError):
+            return "GitHub bağlantısı zaman aşımına uğradı."
+        return "Güncelleme bilgisi doğrulanamadı."
 
     def _offer_update(self):
         if self._update is None or self._update_busy:

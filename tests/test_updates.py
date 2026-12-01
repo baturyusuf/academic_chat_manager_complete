@@ -67,6 +67,21 @@ def test_untrusted_redirect():
     with pytest.raises(ValueError):
         updates._trusted_url("http://github.com/setup.exe")
 
+
+def test_https_keeps_default_trust_roots_and_loads_bundled_certs(monkeypatch):
+    from unittest.mock import Mock
+
+    context = Mock()
+    create_context = Mock(return_value=context)
+    opener = Mock()
+    monkeypatch.setattr(updates.ssl, "create_default_context", create_context)
+    monkeypatch.setattr(updates, "build_opener", lambda *handlers: opener)
+
+    assert updates._open(updates.LATEST) is opener.open.return_value
+    create_context.assert_called_once_with()
+    context.load_verify_locations.assert_called_once_with(cafile=updates.certifi.where())
+
+
 def test_download_verifies_before_return(monkeypatch, tmp_path):
     import io
     envelope, public = signed()

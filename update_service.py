@@ -67,7 +67,11 @@ class _Redirect(HTTPRedirectHandler):
 
 def _open(url):
     _trusted_url(url)
-    opener = build_opener(_Redirect(), HTTPSHandler(context=ssl.create_default_context(cafile=certifi.where())))
+    # Load the OS trust store first (including Windows ROOT/CA). Passing
+    # cafile to create_default_context would replace those default roots.
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=certifi.where())
+    opener = build_opener(_Redirect(), HTTPSHandler(context=context))
     return opener.open(Request(url, headers={"User-Agent": "AcademicChatManager-Updater/1"}), timeout=20)
 
 

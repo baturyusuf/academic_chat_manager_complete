@@ -33,6 +33,34 @@ def window(qapp, monkeypatch, tmp_path):
     window.close()
 
 
+async def test_update_check_shows_failure_and_can_be_retried(window, monkeypatch):
+    import ssl
+    from urllib.error import URLError
+    from academic_chat_manager import update_view
+
+    monkeypatch.setattr(window, "_updates_enabled", lambda: True)
+
+    def fail_check(*args):
+        raise URLError(ssl.SSLCertVerificationError("untrusted certificate"))
+
+    monkeypatch.setattr(update_view.update_service, "check_update", fail_check)
+    await window._check_updates(manual=True)
+
+    assert "Tekrar dene" in window.update_button.text()
+    assert "TLS sertifikası" in window.update_button.toolTip()
+    assert "TLS sertifikası" in window.statusBar().currentMessage()
+    assert window.update_button.isEnabled()
+    assert window._update is None
+
+    verified_update = update_view.update_service.Update("0.1.42", 12, "0" * 64, b"verified")
+    monkeypatch.setattr(update_view.update_service, "check_update", lambda *args: verified_update)
+    await window._check_updates(manual=True)
+
+    assert window.update_button.text() == "↑ Güncelleme: v0.1.42"
+    assert window._update is verified_update
+    assert window.update_button.isEnabled()
+
+
 def test_folder_badges_count_only_direct_children(window):
     store = window.store
     root = store.create_collection("RUDIC")
