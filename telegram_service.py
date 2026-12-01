@@ -2,13 +2,17 @@
 from __future__ import annotations
 import asyncio
 import os
+import json
 import tempfile
 import time
 import re
-from datetime import timezone
 from pathlib import Path
 from telethon import TelegramClient, events, errors, types, utils
-from telethon.tl.functions.messages import GetHistoryRequest, SendReactionRequest, GetMessagesReactionsRequest, ExportChatInviteRequest
+from telethon.tl.functions.messages import (
+    ExportChatInviteRequest, GetAvailableReactionsRequest, GetFullChatRequest,
+    GetMessagesReactionsRequest, SendReactionRequest,
+)
+from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.help import GetAppConfigRequest
 try:
     from .media import media_metadata
@@ -83,8 +87,12 @@ class TelegramService:
     def __init__(self,session_path:Path):
         self.session_path=Path(session_path); self.client=None; self._code_hash=None; self._phone=None; self._dialogs={}; self._read_outbox_max_ids={}; self._updates_started=False; self.on_message=None
         self._reaction_lock=asyncio.Lock();self._reaction_limit_cache=None
+        self._reaction_choices = {}
+        self._reaction_catalog = None
     async def connect(self,api_id:int,api_hash:str):
         self._reaction_limit_cache=None;self._updates_started=False
+        self._reaction_choices.clear()
+        self._reaction_catalog = None
         self.client=TelegramClient(str(self.session_path),api_id,api_hash,connection_retries=5,request_retries=3,auto_reconnect=True,timeout=15)
         await self.client.connect()
         session_file=Path(str(self.session_path)+".session")
@@ -129,19 +137,46 @@ class TelegramService:
         return int(peer_id)
     def is_message_read(self,peer_id,message_id):
         return bool(message_id and int(message_id)<=self._read_outbox_max_ids.get(int(peer_id),0))
+    def message_row(self, peer_id, message):
+        sender = getattr(message, "sender", None)
+        sender_name = utils.get_display_name(sender) if sender is not None else ""
+        metadata = media_metadata(message)
+        reply = getattr(message, "reply_to", None)
+        reply_peer = getattr(reply, "reply_to_peer_id", None)
+        return {
+            "peer_id": peer_id, "message_id": message.id, "sender_id": message.sender_id,
+            "sender_name": sender_name or ("Siz" if message.out else str(message.sender_id or "")),
+            "text": message.message or "", "date": message.date.isoformat() if message.date else None,
+            "outgoing": int(message.out), "read": int(message.out and self.is_message_read(peer_id, message.id)),
+            "media_json": json.dumps(metadata, ensure_ascii=False) if metadata else None,
+            "reactions_json": json.dumps(reaction_rows(message), ensure_ascii=False),
+            "reply_to_message_id": getattr(reply, "reply_to_msg_id", None),
+            "reply_to_peer_id": utils.get_peer_id(reply_peer) if reply_peer is not None else None,
+            "reply_quote_text": getattr(reply, "quote_text", None),
+            **edit_metadata(message), "message": message,
+        }
+
     async def history(self,peer_id,limit=50,before_id=None):
-        msgs=await self.client.get_messages(self._entity(peer_id),limit=limit,max_id=before_id or 0)
-        rows=[]
-        for m in reversed(msgs):
-            # Message sender entities are often already present in the Telegram update;
-            # do not issue one network request per message while paging history.
-            sender=getattr(m,"sender",None)
-            sender_name=(" ".join(filter(None,[getattr(sender,"first_name",None),getattr(sender,"last_name",None)])) or getattr(sender,"title",None)) if sender else ("Siz" if m.out else str(m.sender_id or ""))
-            file=media_metadata(m)
-            reactions=reaction_rows(m)
-            reply_id=getattr(getattr(m,"reply_to",None),"reply_to_msg_id",None)
-            rows.append({"peer_id":peer_id,"message_id":m.id,"sender_id":m.sender_id,"sender_name":sender_name,"text":m.message or "","date":m.date.isoformat() if m.date else None,"outgoing":int(m.out),"read":int(bool(m.out and self.is_message_read(peer_id,m.id))),"media_json":__import__('json').dumps(file,ensure_ascii=False) if file else None,"reactions_json":__import__('json').dumps(reactions,ensure_ascii=False),"reply_to_message_id":reply_id,**edit_metadata(m),"message":m})
-        return rows
+        messages = await self.client.get_messages(self._entity(peer_id), limit=limit, max_id=before_id or 0)
+        return [self.message_row(peer_id, message) for message in reversed(messages)]
+
+    async def history_around(self, peer_id, message_id):
+        peer = self._entity(peer_id)
+        messages = await self.client.get_messages(peer, limit=50, offset_id=message_id, add_offset=-25)
+        nearby = {message.id: message for message in messages if message}
+        if message_id not in nearby:
+            target = await self.client.get_messages(peer, ids=message_id)
+            if target is None or isinstance(target, types.MessageEmpty):
+                return []
+            nearby[message_id] = target
+        return [self.message_row(peer_id, nearby[mid]) for mid in sorted(nearby)]
+
+    async def reply_target(self, peer_id, message_id):
+        message = await self.client.get_messages(self._entity(peer_id), ids=message_id)
+        if message is None or isinstance(message, types.MessageEmpty):
+            return peer_id, None
+        row = self.message_row(peer_id, message)
+        return row["reply_to_peer_id"] or peer_id, row["reply_to_message_id"]
     async def send_text(self,peer_id,text,reply_to=None):return await self.client.send_message(self._entity(peer_id),text,reply_to=reply_to)
     async def export_chat_invite_link(self,peer_id,access_hash=None):
         """Return a public URL or create an additional private invite; never revoke existing links."""
@@ -201,6 +236,35 @@ class TelegramService:
         self._reaction_limit_cache=(now,limit)
         return limit
 
+    async def available_reaction_emojis(self, peer_id):
+        """Return Telegram's active standard reactions for this conversation."""
+        now = time.monotonic()
+        cached = self._reaction_choices.get(peer_id)
+        if cached and now - cached[0] < 60:
+            return cached[1]
+
+        raw_id, peer_type = utils.resolve_id(peer_id)
+        policy = types.ChatReactionsAll()
+        if peer_type is types.PeerChat:
+            full = await self.client(GetFullChatRequest(raw_id))
+            policy = full.full_chat.available_reactions
+        elif peer_type is types.PeerChannel:
+            full = await self.client(GetFullChannelRequest(self._entity(peer_id)))
+            policy = full.full_chat.available_reactions
+
+        if isinstance(policy, types.ChatReactionsSome):
+            choices = tuple(item.emoticon for item in policy.reactions if isinstance(item, types.ReactionEmoji))
+        elif isinstance(policy, types.ChatReactionsAll):
+            if self._reaction_catalog is None:
+                result = await self.client(GetAvailableReactionsRequest(hash=0))
+                choices = tuple(item.reaction for item in result.reactions if not item.inactive)
+                self._reaction_catalog = choices
+            choices = self._reaction_catalog
+        else:
+            choices = ()
+        self._reaction_choices[peer_id] = (now, choices)
+        return choices
+
     @staticmethod
     def _reaction_update(result,peer_id,message_id):
         for update in getattr(result,"updates",[]) or []:
@@ -226,6 +290,9 @@ class TelegramService:
             # The official desktop client omits the optional reaction vector when clearing the last reaction.
             try:
                 result=await self.client(SendReactionRequest(peer=peer,msg_id=message_id,reaction=desired or None,add_to_recent=outcome!="removed"))
+            except errors.ReactionInvalidError:
+                self._reaction_choices.pop(int(peer_id), None)
+                raise
             except errors.MessageNotModifiedError:
                 result=None
                 outcome="unchanged"
@@ -293,10 +360,10 @@ class TelegramService:
         if self._updates_started:return
         self._updates_started=True
         async def on_new_message(event):
-            m=event.message; peer_id=utils.get_peer_id(event.message.peer_id); sender=getattr(m,"sender",None)
-            name=(" ".join(filter(None,[getattr(sender,"first_name",None),getattr(sender,"last_name",None)])) or getattr(sender,"title",None)) if sender else ("Siz" if m.out else str(m.sender_id or ""))
-            media=media_metadata(m)
-            row={"peer_id":peer_id,"chat_title":getattr(event.chat,"title",None) or getattr(event.chat,"first_name",None) or name,"message_id":m.id,"sender_id":m.sender_id,"sender_name":name,"text":m.message or "","date":m.date.isoformat() if m.date else None,"outgoing":int(m.out),"read":int(bool(m.out and self.is_message_read(peer_id,m.id))),"media_json":__import__('json').dumps(media,ensure_ascii=False) if media else None,"reactions_json":__import__('json').dumps(reaction_rows(m),ensure_ascii=False),**edit_metadata(m),"message":m}
+            m = event.message
+            peer_id = utils.get_peer_id(m.peer_id)
+            row = self.message_row(peer_id, m)
+            row["chat_title"] = getattr(event.chat, "title", None) or getattr(event.chat, "first_name", None) or row["sender_name"]
             entity = event.chat or self._dialogs.get(peer_id)
             row["chat_kind"] = self._chat_kind(entity) if entity is not None else None
             row["mentioned"] = bool(getattr(m, "mentioned", False))

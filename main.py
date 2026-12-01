@@ -96,9 +96,11 @@ class ConnectDialog(QDialog):
     def _request_code(self): asyncio.create_task(self._request_code_async())
     async def _request_code_async(self):
         try:
-            api_id,api_hash=self._service(); await self.service.connect(api_id,api_hash)
-            if await self.service.client.is_user_authorized():
-                self._authorized=True; self.user=await self.service.client.get_me(); self.accept(); return
+            api_id,api_hash=self._service()
+            result = await self.service.connect(api_id,api_hash)
+            if result.get("authorized"):
+                self._finish_login(result["user"])
+                return
             await self.service.request_code(self.phone.text().strip()); self.code.show(); self.login.show(); self.sendcode.setEnabled(False); self.status.setText("Kod Telegram uygulamanıza gönderildi. Kodu girin.")
         except Exception as e:self.status.setText(f"Bağlantı kurulamadı: {e}")
     def _login(self):asyncio.create_task(self._login_async())
@@ -109,13 +111,24 @@ class ConnectDialog(QDialog):
                 self.password.show(); self.status.setText("İki aşamalı doğrulama şifresini girin ve yeniden doğrulayın.")
                 result=await self.service.sign_in(self.phone.text().strip(),self.code.text().strip(),self.password.text()) if self.password.text() else result
             if result.get("authorized"):
-                self._authorized=True; self.user=result["user"]
-                try:security.save_secret("api_hash",self.apihash.text().strip())
-                except Exception as e:QMessageBox.warning(self,"Güvenli saklama kullanılamıyor",f"Bu oturumda API Hash işletim sistemi kasasına kaydedilemedi. Yeniden açılışta tekrar girmeniz gerekebilir.\n\n{e}")
-                self._preferences.setValue("telegram/api_id",self.apiid.text().strip()); self.accept()
+                self._finish_login(result["user"])
             elif self.password.text(): self.status.setText("Giriş tamamlanamadı; kodu/şifreyi kontrol edin.")
             else:self.status.setText("Kod kabul edilmedi. Yeniden deneyin.")
         except Exception as e:self.status.setText(f"Doğrulama başarısız: {e}")
+
+    def _finish_login(self, user):
+        self.user = user
+        self._authorized = True
+        self._preferences.setValue("telegram/api_id", self.apiid.text().strip())
+        try:
+            security.save_secret("api_hash", self.apihash.text().strip())
+        except Exception as error:
+            warning = QMessageBox(QMessageBox.Warning, "Güvenli saklama kullanılamıyor",
+                                  f"API Hash kaydedilemedi. Yeniden açılışta tekrar girmeniz gerekebilir.\n\n{error}",
+                                  QMessageBox.Ok, self.parentWidget())
+            warning.setAttribute(Qt.WA_DeleteOnClose)
+            warning.open()
+        self.accept()
     def closeEvent(self,event):
         if self.service and not self._authorized:asyncio.create_task(self.service.disconnect())
         super().closeEvent(event)
@@ -148,6 +161,10 @@ class MainWindow(QMainWindow, ChatView, MediaView, CollectionView, BulkView,
         self.store = store if store is not None else Store()
         self.telegram = None
         self.dialogs = {}
+        self._dialog_sync_service = None
+        self._dialog_sync_timer = QTimer(self)
+        self._dialog_sync_timer.setInterval(120_000)
+        self._dialog_sync_timer.timeout.connect(lambda: asyncio.create_task(self.sync_chats(background=True)))
         self._allow_close = False
         self.active_nav = "chats"
         self._init_chat_view()
@@ -217,7 +234,17 @@ class MainWindow(QMainWindow, ChatView, MediaView, CollectionView, BulkView,
 
     def _conversation_panel(self):
         self.conversation=QFrame(objectName="conversation");self.conversation.setMinimumWidth(360);v=QVBoxLayout(self.conversation);v.setContentsMargins(0,0,0,0);v.setSpacing(0);head=QFrame(objectName="chatHeader");h=QHBoxLayout(head);h.setContentsMargins(15,10,15,10);self.chat_avatar=QLabel();self.chat_avatar.setFixedSize(42,42);h.addWidget(self.chat_avatar);hv=QVBoxLayout();self.chat_title=QLabel("Sohbet seçin",objectName="sectionTitle");self.chat_meta=QLabel("Telegram mesajları burada yüklenecek",objectName="muted");hv.addWidget(self.chat_title);hv.addWidget(self.chat_meta);h.addLayout(hv);h.addStretch();self.message_search=QLineEdit();self.message_search.setPlaceholderText("Bu sohbette ara");self.message_search.setMaximumWidth(250);self.message_search.returnPressed.connect(self.search_messages);h.addWidget(self.message_search);v.addWidget(head)
-        self.older_messages_btn=_icon_button("up","Önceki mesajları yükle");self.older_messages_btn.setObjectName("olderMessages");self.older_messages_btn.clicked.connect(self.load_older_messages);v.addWidget(self.older_messages_btn,0,Qt.AlignHCenter);self.messages=MessageListWidget();self.messages.setContextMenuPolicy(Qt.CustomContextMenu);self.messages.customContextMenuRequested.connect(self._message_menu);self.messages.verticalScrollBar().valueChanged.connect(lambda *_:self._schedule_visible_previews());v.addWidget(self.messages,1)
+        history_controls = QHBoxLayout()
+        self.older_messages_btn=_icon_button("up","Önceki mesajları yükle");self.older_messages_btn.setObjectName("olderMessages");self.older_messages_btn.clicked.connect(self.load_older_messages)
+        self.latest_messages_btn = QPushButton("Son mesajlara dön")
+        self.latest_messages_btn.clicked.connect(self._show_latest_messages)
+        self.latest_messages_btn.hide()
+        history_controls.addStretch()
+        history_controls.addWidget(self.older_messages_btn)
+        history_controls.addWidget(self.latest_messages_btn)
+        history_controls.addStretch()
+        v.addLayout(history_controls)
+        self.messages=MessageListWidget();self.messages.setContextMenuPolicy(Qt.CustomContextMenu);self.messages.customContextMenuRequested.connect(self._message_menu);self.messages.verticalScrollBar().valueChanged.connect(lambda *_:self._schedule_visible_previews());v.addWidget(self.messages,1)
         compose=QFrame(objectName="compose");compose_v=QVBoxLayout(compose);compose_v.setContentsMargins(12,8,12,8)
         self.reply_preview_frame=QFrame(objectName="replyPreviewFrame");reply_row=QHBoxLayout(self.reply_preview_frame);reply_row.setContentsMargins(10,5,6,5);self.reply_preview=QLabel("");self.reply_preview.setWordWrap(True);reply_row.addWidget(self.reply_preview,1);self.clear_reply_btn=_icon_button("close",tooltip="Yanıtı iptal et");self.clear_reply_btn.clicked.connect(self._clear_reply);reply_row.addWidget(self.clear_reply_btn);self.reply_preview_frame.hide();compose_v.addWidget(self.reply_preview_frame)
         self.pending_files_label=QLabel("");self.pending_files_label.setObjectName("muted");compose_v.addWidget(self.pending_files_label);ch=QHBoxLayout();ch.setSpacing(8);attach=_icon_button("attach",tooltip="Dosya ekle");attach.setMinimumSize(38,38);attach.clicked.connect(self.attach_to_chat);ch.addWidget(attach);self.message_input=FileDropTextEdit();self.message_input.send_on_enter=False;self.message_input.setMinimumHeight(42);self.message_input.setMaximumHeight(90);self.message_input.setPlaceholderText("Mesaj yazın veya dosyaları buraya sürükleyin…");self.message_input.filesDropped.connect(self._add_chat_files);self.message_input.sendRequested.connect(self.send_message);ch.addWidget(self.message_input,1);self.emoji_button=_icon_button("emoji",tooltip="Emoji ekle");self.emoji_button.setMinimumSize(38,38);self.emoji_button.clicked.connect(self._show_emoji_picker);ch.addWidget(self.emoji_button);send=_icon_button("bulk","Gönder");send.setObjectName("primary");send.setMinimumHeight(38);send.clicked.connect(self.send_message);ch.addWidget(send);compose_v.addLayout(ch);self.clear_attachments=_icon_button("close","Ekleri kaldır");self.clear_attachments.setObjectName("clearAttachments");self.clear_attachments.setToolTip("Gönderilecek tüm ekleri kaldır");self.clear_attachments.setAccessibleName("Tüm ekleri kaldır");self.clear_attachments.setAccessibleDescription("Mesaj metnini değiştirmeden bekleyen ekleri kaldırır.");self.clear_attachments.clicked.connect(self._clear_chat_files);self.clear_attachments.setVisible(False);clear_row=QHBoxLayout();clear_row.addStretch();clear_row.addWidget(self.clear_attachments);compose_v.addLayout(clear_row);v.addWidget(compose);return self.conversation
@@ -269,7 +296,12 @@ class MainWindow(QMainWindow, ChatView, MediaView, CollectionView, BulkView,
             if previous:
                 try:await previous.disconnect()
                 except Exception:pass
-            api_id=int(self._preferences.value("telegram/api_id"));api_hash=security.get_secret("api_hash");self.telegram=TelegramService(app_data_dir()/"telegram_user_session");result=await self.telegram.connect(api_id,api_hash)
+            api_id=int(self._preferences.value("telegram/api_id"));api_hash=security.get_secret("api_hash")
+            service = TelegramService(self._app_data_dir() / "telegram_user_session")
+            self.telegram = service
+            result = await service.connect(api_id,api_hash)
+            if self.telegram is not service:
+                return
             if result.get('authorized'):
                 if self._connected(result['user']):await self.sync_chats()
                 else:await self._discard_new_account_session()
@@ -296,23 +328,60 @@ class MainWindow(QMainWindow, ChatView, MediaView, CollectionView, BulkView,
                 lambda row,s=service:self._on_live_message(row) if self.telegram is s else None,
                 lambda row,s=service:self._on_message_edited(row) if self.telegram is s else None,
                 lambda peer_id,max_id,s=service:self._on_message_read(peer_id,max_id) if self.telegram is s else None)
+            self._dialog_sync_timer.start()
         self._schedule_visible_previews()
         return True
 
     async def _discard_new_account_session(self):
+        self._dialog_sync_timer.stop()
         service=self.telegram;self.telegram=None
         if service:
             try:await service.log_out()
             except Exception:await service.disconnect()
         self.connection_label.setText("●  Bağlantı yok");self.account_status.setText("Bağlı değil")
 
-    async def sync_chats(self):
+    async def sync_chats(self, *, background=False):
+        service = self.telegram
+        if not service or not service.client or not service.client.is_connected():
+            if not background:
+                self.statusBar().showMessage("Sohbetleri eşitlemek için Telegram'a bağlanın.", 6000)
+            return
+        if self._dialog_sync_service is service:
+            return
+        self._dialog_sync_service = service
         try:
-            rows=await self.telegram.load_dialogs();self.store.upsert_chats(rows,complete_sync=True);self.dialogs={r['peer_id']:r for r in rows};self.refresh_chats();self.refresh_tree();self.statusBar().showMessage(f"{len(rows)} sohbet eşitlendi",6000)
-            if self.active_nav=="notifications":self._refresh_notification_chats()
-        except Exception as e:QMessageBox.warning(self,"Senkronizasyon başarısız",str(e))
+            rows = await service.load_dialogs()
+            if self.telegram is not service:
+                return
+            previous = self.dialogs
+            snapshot = {row["peer_id"]: row for row in rows}
+            if background and snapshot == previous:
+                return
+            self.store.upsert_chats(rows, complete_sync=True)
+            self.dialogs = snapshot
+            self.refresh_chats()
+            folder_fields = ("title", "kind", "can_send")
+            if (not background or previous.keys() != self.dialogs.keys()
+                    or any(any(row[key] != previous[peer_id][key] for key in folder_fields)
+                           for peer_id, row in self.dialogs.items())):
+                self.refresh_tree()
+                if self.active_nav == "notifications":
+                    self._refresh_notification_chats()
+            if self.context_mode == "chat" and self.selected_peer in self.dialogs:
+                chat = self.dialogs[self.selected_peer]
+                self.chat_title.setText(chat["title"])
+                self.chat_meta.setText(f"{chat['kind']} · {chat.get('username') or 'Telegram'}")
+            if not background:
+                self.statusBar().showMessage(f"{len(rows)} sohbet eşitlendi", 6000)
+        except Exception as error:
+            if self.telegram is service:
+                self.statusBar().showMessage(f"Sohbetler eşitlenemedi: {error}", 10000)
+        finally:
+            if self._dialog_sync_service is service:
+                self._dialog_sync_service = None
 
     async def disconnect_telegram(self):
+        self._dialog_sync_timer.stop()
         service=self.telegram;self.telegram=None
         if service:await service.disconnect()
         self.connection_label.setText("●  Bağlantı yok");self.account_status.setText("Bağlı değil");self.statusBar().showMessage("Telegram bağlantısı kesildi")
@@ -333,6 +402,7 @@ class MainWindow(QMainWindow, ChatView, MediaView, CollectionView, BulkView,
         self._cancel_image_preview_tasks();self.store.set_preference('appearance/credit',self.credit_check.isChecked());super().closeEvent(event)
 
     async def _shutdown(self):
+        self._dialog_sync_timer.stop()
         self._cancel_image_preview_tasks()
         if self.bulk_task and not self.bulk_task.done():
             try:await self.bulk_task

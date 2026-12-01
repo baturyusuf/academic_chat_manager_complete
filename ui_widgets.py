@@ -46,16 +46,21 @@ class CollectionTree(QTreeWidget):
         else: super().dropEvent(e)
 
 
-class ClickableImagePreview(QLabel):
+class ClickableLabel(QLabel):
     clicked=Signal()
     def mouseReleaseEvent(self,event):
         if event.button()==Qt.LeftButton:self.clicked.emit();event.accept();return
         super().mouseReleaseEvent(event)
 
 
+class ClickableImagePreview(ClickableLabel):
+    pass
+
+
 class MessageBubbleRow(QWidget):
     contextMenuRequested = Signal(QPoint)
     downloadRequested = Signal(dict)
+    replyRequested = Signal(object, object, int)
 
     def __init__(self, message, parent=None):
         super().__init__(parent)
@@ -92,10 +97,25 @@ class MessageBubbleRow(QWidget):
         content.addWidget(sender)
         try:reply=json.loads(message.get("reply_json") or "null")
         except (TypeError,json.JSONDecodeError):reply=None
-        if reply:
+        if isinstance(reply, dict) and reply:
             quote=(reply.get("text") or "[Medya veya dosya]").replace("\n"," ").strip()
             if len(quote)>140:quote=quote[:137]+"…"
-            self.reply_quote=QLabel(f"↪ {reply.get('sender') or 'Mesaj'}\n{quote}",self.bubble,objectName="replyQuote");self.reply_quote.setWordWrap(True);content.addWidget(self.reply_quote)
+            target_id = reply.get("message_id")
+            target_peer = reply.get("peer_id") or message.get("peer_id")
+            if not target_id and target_peer is not None and reply.get("sender") == "Yanıtlanan mesaj":
+                _, _, old_id = quote.partition("Mesaj #")
+                if old_id.isdecimal():
+                    target_id = int(old_id)
+            source_id = message.get("message_id")
+            label = ClickableLabel if (target_id or source_id) and target_peer is not None else QLabel
+            self.reply_quote = label(f"↪ {reply.get('sender') or 'Mesaj'}\n{quote}", self.bubble, objectName="replyQuote")
+            self.reply_quote.setTextFormat(Qt.PlainText)
+            self.reply_quote.setWordWrap(True)
+            if isinstance(self.reply_quote, ClickableLabel):
+                self.reply_quote.setCursor(Qt.PointingHandCursor)
+                self.reply_quote.setToolTip("Alıntılanan mesaja git")
+                self.reply_quote.clicked.connect(lambda: self.replyRequested.emit(target_peer, target_id, source_id or 0))
+            content.addWidget(self.reply_quote)
         content.addWidget(body)
         if not body_text:body.hide()
         self.attachment_buttons=[]

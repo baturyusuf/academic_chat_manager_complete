@@ -6,17 +6,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from PySide6.QtCore import QItemSelectionModel, QSize, QTimer, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPalette, QPixmap
-from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QLabel, QListWidgetItem, QMessageBox
+from PySide6.QtWidgets import QAbstractItemView, QApplication, QFileDialog, QInputDialog, QLabel, QListWidgetItem, QMessageBox
 from qasync import asyncSlot
+from telethon import errors
 
 if __package__:
     from .media import decode_media, media_metadata
-    from .telegram_service import edit_metadata, edited_message_row, emoji_key, reaction_rows
+    from .telegram_service import edit_metadata, edited_message_row, emoji_key
     from .ui_common import _format_chat_datetime, _icon_size, _line_icon, _local_datetime
     from .ui_widgets import MessageBubbleRow
 else:  # Direct and frozen entry points
     from media import decode_media, media_metadata
-    from telegram_service import edit_metadata, edited_message_row, emoji_key, reaction_rows
+    from telegram_service import edit_metadata, edited_message_row, emoji_key
     from ui_common import _format_chat_datetime, _icon_size, _line_icon, _local_datetime
     from ui_widgets import MessageBubbleRow
 
@@ -33,6 +34,8 @@ class ChatView:
         self.active_recipient_ids = []
         self.context_mode = "none"
         self._chat_open_generation = 0
+        self._history_before_id = None
+        self._history_navigation_generation = 0
         self.active_kind = "Tümü"
         self._avatar_cache = {}
         self._avatar_loading = set()
@@ -133,17 +136,19 @@ class ChatView:
             row=self.messages.itemWidget(item);avatar=getattr(row,"sender_avatar",None) if row else None
             if avatar and data.get("show_sender_avatar",True):avatar.setPixmap(icon.pixmap(30,30))
 
-    def _activate_chat_context(self,peer_id,owner_collection=None):
+    def _activate_chat_context(self,peer_id,owner_collection=None,*,open_latest=True):
         row=self.store.chat(peer_id)
         if not row:return
         self._chat_open_generation+=1;generation=self._chat_open_generation
+        self._reset_history_position()
         self.context_mode="chat";self.selected_peer=int(peer_id);self.active_collection_ids=[];self.active_recipient_ids=[int(peer_id)];self.current_collection=owner_collection
         self._clear_reply();self._clear_chat_files();self.older_messages_btn.setEnabled(True);self.message_search.setEnabled(True)
         self.chat_title.setText(row['title']);self.chat_meta.setText(f"{row['kind']} · {row.get('username') or 'Telegram'}");self.chat_avatar.setPixmap((self._avatar_cache.get(int(peer_id)) or self._avatar_icon(row['title'])).pixmap(42,42))
         try:asyncio.get_running_loop().create_task(self._ensure_chat_avatar(int(peer_id)))
         except RuntimeError:pass
         self.message_input.send_on_enter=True;self.message_input.setPlaceholderText("Mesaj yazın veya dosyaları buraya sürükleyin… (Enter: gönder, Shift+Enter: yeni satır)");self.messages.clear()
-        asyncio.create_task(self._open_telegram_chat(int(peer_id),generation))
+        if open_latest:
+            asyncio.create_task(self._open_telegram_chat(int(peer_id),generation))
 
     def _chat_menu(self,pos):
         item=self.chat_list.itemAt(pos)
@@ -186,6 +191,7 @@ class ChatView:
     def _activate_chat_selection(self,peer_ids):
         peers=list(dict.fromkeys(int(peer_id) for peer_id in peer_ids))
         if len(peers)<2:return
+        self._reset_history_position()
         self._chat_open_generation+=1;self.context_mode="selection";self.selected_peer=None;self.current_collection=None;self.active_collection_ids=[];self.active_recipient_ids=peers;self._clear_reply();self._clear_chat_files();self.older_messages_btn.setEnabled(False);self.message_search.setEnabled(False)
         self.chat_title.setText(f"{len(peers)} sohbet seçildi");self.chat_meta.setText("Sağ tıklayarak klasöre ekleyin veya toplu mesaj gönderin")
         self.message_input.send_on_enter=False;self.message_input.setPlaceholderText("Seçili sohbetlere gönderilecek mesaj… (Enter: yeni satır)");self.messages.clear()
@@ -200,34 +206,82 @@ class ChatView:
                 try:await self.telegram.mark_read(peer_id,rows[-1]['message_id']);self.store.clear_unread(peer_id);self.refresh_chats()
                 except Exception:self.statusBar().showMessage("Okundu durumu Telegram tarafından onaylanmadı",5000)
 
+    def _add_reply_metadata(self, peer_id, rows, reply_context=None):
+        if not any(row.get("reply_to_message_id") for row in rows):
+            return
+        known = {row["message_id"]: row for row in self.store.messages(peer_id, 500)}
+        known.update({row["message_id"]: row for row in rows})
+        for row in rows:
+            reply_id = row.get("reply_to_message_id")
+            if not reply_id:
+                continue
+            reply_peer = row.get("reply_to_peer_id") or peer_id
+            target = None
+            if reply_peer == peer_id:
+                target = known.get(reply_id)
+                if reply_context and reply_context.get("message_id") == reply_id:
+                    target = reply_context
+            sender = (target.get("sender_name") or target.get("sender")) if target else None
+            preview = row.get("reply_quote_text")
+            if not preview:
+                preview = (target.get("text") or "[Medya veya dosya]") if target else f"Mesaj #{reply_id}"
+            row["reply_json"] = json.dumps({
+                "message_id": reply_id, "peer_id": reply_peer,
+                "sender": sender or "Yanıtlanan mesaj", "text": preview,
+            }, ensure_ascii=False)
+
+    def _is_current_chat(self, peer_id, generation):
+        return (self.context_mode == "chat" and self.selected_peer == peer_id
+                and self._chat_open_generation == generation)
+
+    def _reset_history_position(self):
+        self._history_navigation_generation += 1
+        self._history_before_id = None
+        self.latest_messages_btn.hide()
+
+    def _show_latest_messages(self):
+        self._reset_history_position()
+        self.message_search.clear()
+        self._render_messages(self.selected_peer, stick_to_bottom=True)
+
     async def load_history(self,peer_id,before=None,generation=None,reply_context=None):
-        if not self.telegram:return
+        service = self.telegram
+        if not service:return
         generation=self._chat_open_generation if generation is None else generation
+        navigation = self._history_navigation_generation
         try:
-            rows=await self.telegram.history(peer_id,50,before)
-            known={int(row["message_id"]):row for row in self.store.messages(peer_id,500)}
-            known.update({int(row["message_id"]):row for row in rows})
-            for row in rows:
-                reply_id=row.get("reply_to_message_id")
-                if reply_id is None:continue
-                target=reply_context if reply_context and int(reply_context.get("message_id",-1))==int(reply_id) else known.get(int(reply_id))
-                if target:
-                    row["reply_json"]=json.dumps({"sender":target.get("sender_name") or target.get("sender") or "Mesaj","text":target.get("text") or "[Medya veya dosya]"},ensure_ascii=False)
-                else:row["reply_json"]=json.dumps({"sender":"Yanıtlanan mesaj","text":f"Mesaj #{reply_id}"},ensure_ascii=False)
-            self.store.cache_messages([{k:r.get(k) for k in ['peer_id','message_id','sender_id','sender_name','text','date','outgoing','media_json','reactions_json','reply_json','edit_date','edit_hidden']} for r in rows])
-            if generation==self._chat_open_generation and self.context_mode=="chat" and self.selected_peer==peer_id:self._render_messages(peer_id)
+            rows = await service.history(peer_id, 50, before)
+            if self.telegram is not service:
+                return
+            self._add_reply_metadata(peer_id, rows, reply_context)
+            self.store.cache_messages(rows)
+            if not self._is_current_chat(peer_id, generation):
+                return
+            if before is not None:
+                if navigation != self._history_navigation_generation:
+                    return
+                if not rows and not self.store.messages(peer_id, 1, before):
+                    self.statusBar().showMessage("Daha eski mesaj yok.", 4000)
+                    return
+                self._history_before_id = before
+                self.latest_messages_btn.show()
+                self._render_messages(peer_id, stick_to_bottom=True)
+            else:
+                self._render_messages(peer_id)
         except Exception as e:
             if generation==self._chat_open_generation and self.selected_peer==peer_id:self.statusBar().showMessage(f"Mesaj geçmişi yüklenemedi: {e}",10000)
 
     def load_older_messages(self):
         if self.selected_peer is None or not self.telegram:return
-        peer_id=self.selected_peer;generation=self._chat_open_generation;rows=self.store.messages(peer_id,100)
-        if rows:asyncio.create_task(self.load_history(peer_id,rows[0]['message_id'],generation))
+        peer_id=self.selected_peer;generation=self._chat_open_generation;rows=self.store.messages(peer_id,100,self._history_before_id)
+        if rows:
+            self._history_navigation_generation += 1
+            asyncio.create_task(self.load_history(peer_id, rows[0]["message_id"], generation))
 
-    def _render_messages(self,peer_id):
+    def _render_messages(self,peer_id,*,stick_to_bottom=False):
         if self.context_mode!="chat" or self.selected_peer!=peer_id:return
         chat=self.store.chat(peer_id) or {};kind=chat.get("kind")
-        rows=self.store.messages(peer_id,100)
+        rows=self.store.messages(peer_id,100,self._history_before_id)
         read_checker=getattr(self.telegram,"is_message_read",None)
         previous=None
         for m in rows:
@@ -243,6 +297,8 @@ class ChatView:
             previous=m
 
         view=self.messages
+        scrollbar = view.verticalScrollBar()
+        was_at_bottom = scrollbar.value() >= scrollbar.maximum() - 4
         # Reuse rows across live updates, including when the oldest row drops
         # off the end of the 100-message history window.
         positions={m["message_id"]: index for index,m in enumerate(rows)}
@@ -280,7 +336,8 @@ class ChatView:
                     icon=self._avatar_cache.get(int(sender_id)) if sender_id else None
                     message["sender_avatar_icon"]=icon or self._avatar_icon(message.get("sender_name") or "Telegram")
                 self._set_message_bubble(item,message)
-            view.scrollToBottom()
+            if stick_to_bottom or (self._history_before_id is None and was_at_bottom):
+                view.scrollToBottom()
         finally:
             view.setUpdatesEnabled(updates_enabled)
 
@@ -299,6 +356,7 @@ class ChatView:
         self.messages.setItemWidget(item,row)
         row.contextMenuRequested.connect(lambda global_pos,target=item:self._message_menu(self.messages.viewport().mapFromGlobal(global_pos),item=target))
         row.downloadRequested.connect(lambda target:asyncio.create_task(self._download_message(target)))
+        row.replyRequested.connect(lambda target, mid, source: asyncio.create_task(self._jump_to_reply(target, mid, source)))
         for preview in row.findChildren(QLabel,"imagePreview"):
             request=preview.property("mediaRequest")
             if request:
@@ -310,6 +368,75 @@ class ChatView:
                 try:asyncio.get_running_loop().create_task(self._ensure_chat_avatar(sender_id))
                 except RuntimeError:pass
         item.setSizeHint(QSize(max(1,self.messages.viewport().width()),row.sizeHint().height()+8))
+
+    def _scroll_to_message(self, peer_id, message_id):
+        for index in range(self.messages.count()):
+            item = self.messages.item(index)
+            data = item.data(Qt.UserRole) or {}
+            if (data.get("peer_id"), data.get("message_id")) == (peer_id, message_id):
+                self.messages.setCurrentItem(item)
+                self.messages.scrollToItem(item, QAbstractItemView.PositionAtCenter)
+                return True
+        return False
+
+    async def _jump_to_reply(self, peer_id, message_id, source_id=0):
+        if self.context_mode != "chat":
+            return
+        original_peer = self.selected_peer
+        self._history_navigation_generation += 1
+        navigation = self._history_navigation_generation
+        generation = self._chat_open_generation
+        if peer_id == original_peer and self._scroll_to_message(peer_id, message_id):
+            return
+        service = self.telegram
+        if not service or not service.client or not service.client.is_connected():
+            if peer_id == original_peer and message_id:
+                cached = self.store.messages(peer_id, 1, message_id + 1)
+                if cached and cached[0]["message_id"] == message_id:
+                    self._display_reply_history(peer_id, message_id, message_id + 1)
+                    return
+            self.statusBar().showMessage("Alıntılanan mesajı yüklemek için Telegram'a bağlanın.", 5000)
+            return
+
+        def still_current():
+            return (self.telegram is service and self._is_current_chat(original_peer, generation)
+                    and navigation == self._history_navigation_generation)
+
+        try:
+            if message_id is None:
+                peer_id, message_id = await service.reply_target(original_peer, source_id)
+                if not still_current():
+                    return
+                if not message_id:
+                    self.statusBar().showMessage("Alıntılanan mesaj bulunamadı.", 5000)
+                    return
+                if peer_id == original_peer and self._scroll_to_message(peer_id, message_id):
+                    return
+            rows = await service.history_around(peer_id, message_id)
+        except Exception as error:
+            if still_current():
+                self.statusBar().showMessage(f"Alıntılanan mesaj yüklenemedi: {error}", 7000)
+            return
+        if not still_current():
+            return
+        if not any(row["message_id"] == message_id for row in rows):
+            self.statusBar().showMessage("Alıntılanan mesaj bulunamadı.", 5000)
+            return
+        if peer_id != original_peer:
+            if not self.store.chat(peer_id):
+                self.statusBar().showMessage("Alıntının bulunduğu sohbet listede yok.", 5000)
+                return
+            self._activate_chat_context(peer_id, open_latest=False)
+        self._add_reply_metadata(peer_id, rows)
+        self.store.cache_messages(rows)
+        self._display_reply_history(peer_id, message_id, rows[-1]["message_id"] + 1)
+
+    def _display_reply_history(self, peer_id, message_id, before_id):
+        self._history_before_id = before_id
+        self.latest_messages_btn.show()
+        self.message_search.clear()
+        self._render_messages(peer_id)
+        self._scroll_to_message(peer_id, message_id)
 
     def _set_reply(self,message):
         self.reply_to=message.get("message_id");self.reply_context={"sender":message.get("sender_name") or "Mesaj","text":message.get("text") or "[Medya veya dosya]"}
@@ -425,13 +552,48 @@ class ChatView:
         except (TypeError,ValueError):reactions=[]
         if not isinstance(reactions,list):reactions=[]
         own={emoji_key(r["emoji"]):r["emoji"] for r in reactions if isinstance(r,dict) and r.get("chosen") and r.get("emoji")}
-        choices=["👍","❤️","😂","😮","😢","🙏","🔥","🎉"]
-        choices.extend(value for key,value in own.items() if key not in {emoji_key(emoji) for emoji in choices})
-        for emoji in choices:
-            reaction_action=reaction_menu.addAction(emoji)
-            reaction_action.setCheckable(True);reaction_action.setChecked(emoji_key(emoji) in own)
-            reaction_action.setToolTip("Tepkiyi kaldırmak için seçin" if reaction_action.isChecked() else "Tepki bırak")
-            reaction_action.triggered.connect(lambda checked=False,value=emoji,target=m:asyncio.create_task(self._react_to_message(target,value)))
+        favorites = ("👍", "❤️", "😂", "😮", "😢", "🙏", "🔥", "🎉")
+        service = self.telegram
+        load_choices = getattr(service, "available_reaction_emojis", None)
+        menu_open = True
+        loading = None
+
+        def fill_reactions(emojis, empty_label=None):
+            reaction_menu.clear()
+            choices = {emoji_key(emoji): emoji for emoji in emojis}
+            for key, value in own.items():
+                choices.setdefault(key, value)
+            for key, emoji in choices.items():
+                action = reaction_menu.addAction(emoji)
+                action.setCheckable(True)
+                action.setChecked(key in own)
+                action.setToolTip("Tepkiyi kaldırmak için seçin" if key in own else "Tepki bırak")
+                action.triggered.connect(lambda checked=False, value=emoji: asyncio.create_task(self._react_to_message(m, value)))
+            if empty_label:
+                reaction_menu.addAction(empty_label).setEnabled(False)
+
+        async def fetch_choices():
+            try:
+                allowed = await load_choices(m["peer_id"])
+            except Exception:
+                if menu_open and self.telegram is service:
+                    fill_reactions((), "İzinli tepkiler yüklenemedi")
+                return
+            if menu_open and self.telegram is service:
+                by_key = {emoji_key(emoji): emoji for emoji in allowed}
+                ordered = [by_key.pop(key) for emoji in favorites if (key := emoji_key(emoji)) in by_key]
+                fill_reactions([*ordered, *by_key.values()], None if allowed else "Bu sohbette standart tepkiler kapalı")
+
+        def request_choices():
+            nonlocal loading
+            if loading is None or loading.done():
+                loading = asyncio.create_task(fetch_choices())
+
+        if load_choices is not None:
+            fill_reactions((), "İzinli tepkiler yükleniyor…")
+            reaction_menu.aboutToShow.connect(request_choices)
+        else:
+            fill_reactions(favorites)
         download=menu.addAction(icon("download"),"Dosyayı indir…") if decode_media(m.get("media_json")) else None
         edit=delete=None
         if m.get("outgoing"):
@@ -439,6 +601,7 @@ class ChatView:
             edit=menu.addAction(icon("edit"),"Mesajı düzenle")
             delete=menu.addAction(icon("trash",True),"Mesajı sil")
         chosen=menu.exec(self.messages.viewport().mapToGlobal(pos))
+        menu_open = False
         # A dismissed menu returns None. Never let None compare equal to an
         # unavailable action (also None), which previously opened a fake download.
         if chosen is None:return
@@ -453,14 +616,25 @@ class ChatView:
 
     async def _react_to_message(self,message,emoji):
         if not self.telegram or not self.telegram.client or not self.telegram.client.is_connected():
-            QMessageBox.information(self,"Telegram bağlı değil","Tepki bırakmak için Telegram hesabını bağlayın.");return
+            self.statusBar().showMessage("Tepki bırakmak için Telegram hesabını bağlayın.", 6000)
+            return
         service=self.telegram
         try:
             outcome,reactions=await service.send_reaction(message["peer_id"],message["message_id"],emoji)
-        except Exception as e:
-            code=str(getattr(e,"message","")).upper()
-            detail={"REACTION_INVALID":"Bu tepki sohbet için izinli olmayabilir.","REACTIONS_TOO_MANY":"Bu mesaj izin verilen farklı tepki sınırına ulaştı.","PREMIUM_ACCOUNT_REQUIRED":"Bu tepki için Telegram Premium gerekiyor.","REACTION_EMPTY":"Telegram tepki listesini kabul etmedi."}.get(code,str(e))
-            QMessageBox.warning(self,"Tepki gönderilemedi",detail);return
+        except Exception as error:
+            if self.telegram is not service:
+                return
+            details = {
+                "ReactionInvalidError": f"{emoji} tepkisine bu sohbette izin verilmiyor. Menüden izinli bir tepki seçin.",
+                "ReactionsTooManyError": "Bu mesaj izin verilen farklı tepki sınırına ulaştı.",
+                "PremiumAccountRequiredError": "Bu tepki için Telegram Premium gerekiyor.",
+                "ReactionEmptyError": "Telegram tepki listesini kabul etmedi.",
+            }
+            detail = details.get(type(error).__name__, str(error))
+            if isinstance(error, errors.FloodWaitError):
+                detail = f"Telegram {error.seconds} saniye bekleme istedi."
+            self.statusBar().showMessage(f"Tepki gönderilemedi: {detail}", 8000)
+            return
         if self.telegram is not service:return
         if reactions is not None:
             self.store.update_message_reactions(message["peer_id"],message["message_id"],reactions)
@@ -507,14 +681,23 @@ class ChatView:
     async def _search_messages(self):
         query=self.message_search.text().strip()
         if not query:return
+        peer_id = self.selected_peer
+        service = self.telegram
+        generation = self._chat_open_generation
         try:
-            rows=await self.telegram.search_messages(self.selected_peer,query)
+            messages = await service.search_messages(peer_id, query)
+            if self.telegram is not service or not self._is_current_chat(peer_id, generation):
+                return
+            rows = [service.message_row(peer_id, message) for message in reversed(messages)]
+            self._add_reply_metadata(peer_id, rows)
+            self.latest_messages_btn.show()
             self.messages.clear()
-            for m in reversed(rows):
-                metadata=media_metadata(m)
-                reactions=reaction_rows(m)
-                self._append_message_bubble({"peer_id":self.selected_peer,"message_id":m.id,"sender_id":getattr(m,"sender_id",None),"sender_name":"Siz" if m.out else str(getattr(m,"sender_id",None) or "Telegram"),"text":m.message or "","date":m.date.isoformat() if m.date else "","outgoing":int(bool(m.out)),"media_json":json.dumps(metadata,ensure_ascii=False) if metadata else None,"reactions_json":json.dumps(reactions,ensure_ascii=False),**edit_metadata(m)})
-        except Exception as e:QMessageBox.warning(self,"Arama başarısız",str(e))
+            for row in rows:
+                row.pop("message", None)
+                self._append_message_bubble(row)
+        except Exception as error:
+            if self.telegram is service and self._is_current_chat(peer_id, generation):
+                self.statusBar().showMessage(f"Arama başarısız: {error}", 7000)
 
     def refresh_hidden(self):
         if not hasattr(self,"visibility_list"):return
@@ -532,7 +715,8 @@ class ChatView:
         peers=[int(i.data(Qt.UserRole)) for i in self.visibility_list.selectedItems()];self.store.set_hidden(peers,False);self.refresh_hidden();self.refresh_chats()
 
     def _on_live_message(self,row):
-        self.store.cache_messages([{k:row.get(k) for k in ['peer_id','message_id','sender_id','sender_name','text','date','outgoing','media_json','reactions_json','edit_date','edit_hidden']}])
+        self._add_reply_metadata(row["peer_id"], [row])
+        self.store.cache_messages([row])
         if not self.store.chat(row['peer_id']):
             self.store.upsert_chats([{"peer_id":row['peer_id'],"access_hash":None,"title":row.get('chat_title') or "Telegram sohbet","kind":row.get("chat_kind") or ("Grup" if row['peer_id']<0 else "Kişi"),"username":None,"can_send":1,"unread_count":0,"last_message":row['text'] or "Medya","last_message_at":row['date'],"last_message_id":row['message_id'],"last_message_outgoing":row['outgoing'],"last_message_read":row.get('read',0)}])
             if self.active_nav == "notifications":

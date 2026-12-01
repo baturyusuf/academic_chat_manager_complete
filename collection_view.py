@@ -22,6 +22,7 @@ class CollectionView:
 
     def refresh_tree(self):
         if not hasattr(self,"tree"):return
+        expanded = {cid for cid, item in getattr(self, "_tree_items", {}).items() if item.isExpanded()}
         selected=[]
         for old in self.tree.selectedItems():
             selected.append((old.data(0,TREE_NODE_KIND_ROLE),old.data(0,Qt.UserRole),old.data(0,TREE_OWNER_COLLECTION_ROLE)))
@@ -55,7 +56,7 @@ class CollectionView:
                         chat_item.setSelected(True)
                         self.tree.setCurrentItem(chat_item,0,QItemSelectionModel.NoUpdate)
                 append_children(c['id'],item)
-                if query:item.setExpanded(True)
+                if query or c["id"] in expanded:item.setExpanded(True)
         append_children(None)
         self._refresh_ui_icons()
         self.refresh_bulk_collections()
@@ -88,6 +89,7 @@ class CollectionView:
             row=self.store.chat(peer_id)
             if row and row['available'] and not row['hidden']:target_map[peer_id]=row
         self._chat_open_generation+=1;self.context_mode="collection" if len(collection_ids)==1 and not direct_ids else "selection"
+        self._reset_history_position()
         self.selected_peer=None;self.active_collection_ids=collection_ids;self.active_recipient_ids=list(target_map)
         self.current_collection=collection_ids[0] if len(collection_ids)==1 else (owner_ids[0] if owner_ids else None)
         self._clear_reply();self._clear_chat_files();self.older_messages_btn.setEnabled(False);self.message_search.setEnabled(False)

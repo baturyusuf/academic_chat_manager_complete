@@ -193,6 +193,7 @@ def _theme_stylesheet(dark: bool, accent: str) -> str:
     QLabel#reactionSummary{{color:{c['muted']};padding:3px 0}}
     QLabel#replyQuote{{background:{c['raised']};border-left:3px solid {accent};border-radius:5px;padding:5px 8px;color:{c['muted']}}}
     QListWidget#messages::item{{border:0;background:transparent;padding:0}}
+    QListWidget#messages::item:selected{{background:{c['selection']};border-radius:7px}}
     QScrollBar:vertical{{background:transparent;width:10px;margin:3px}}
     QScrollBar::handle:vertical{{background:{c['border']};border-radius:5px;min-height:30px}}
     QScrollBar::handle:vertical:hover{{background:{c['muted']}}}
