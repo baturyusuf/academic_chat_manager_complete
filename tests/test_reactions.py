@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 from telethon import types
 from telethon.tl.functions.help import GetAppConfigRequest
-from telethon.tl.functions.messages import SendReactionRequest
+from telethon.tl.functions.messages import GetFullChatRequest, SendReactionRequest
 
 from academic_chat_manager.telegram_service import TelegramService, next_reactions, reaction_rows
 
@@ -111,3 +111,30 @@ async def test_unchanged_server_response_refreshes_without_failure(tmp_path):
     service.client=Unchanged()
     outcome,rows=await service.send_reaction(-5,42,"👍")
     assert outcome=="unchanged" and rows[0]["chosen"] is True
+
+
+@pytest.mark.asyncio
+async def test_allowed_reactions_come_from_group_and_refresh_after_rejection(tmp_path):
+    from telethon import errors
+
+    class Restricted(Client):
+        def __init__(self):
+            super().__init__()
+            self.allowed = ["👍"]
+
+        async def __call__(self, request):
+            if isinstance(request, GetFullChatRequest):
+                assert request.chat_id == 5
+                policy = types.ChatReactionsSome([types.ReactionEmoji(value) for value in self.allowed])
+                return SimpleNamespace(full_chat=SimpleNamespace(available_reactions=policy))
+            if isinstance(request, SendReactionRequest):
+                raise errors.ReactionInvalidError(request)
+            return await super().__call__(request)
+
+    service = TelegramService(tmp_path / "session")
+    service.client = Restricted()
+    assert await service.available_reaction_emojis(-5) == ("👍",)
+    service.client.allowed = ["😂"]
+    with pytest.raises(errors.ReactionInvalidError):
+        await service.send_reaction(-5, 42, "👍")
+    assert await service.available_reaction_emojis(-5) == ("😂",)
