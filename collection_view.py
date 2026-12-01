@@ -2,6 +2,7 @@
 from __future__ import annotations
 import asyncio
 import json
+from functools import cache
 from PySide6.QtCore import QItemSelectionModel, Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication, QColorDialog, QDialog, QInputDialog, QMessageBox, QTreeWidgetItem
@@ -29,27 +30,35 @@ class CollectionView:
         if not selected and self.current_collection is not None:selected=[("collection",self.current_collection,None)]
         query=self.collection_search.text().strip().lower();self.tree.clear();self._tree_items={}
         collections=self.store.collections();by_parent={}
+        by_id = {collection["id"]: collection for collection in collections}
         for c in collections:by_parent.setdefault(c['parent_id'],[]).append(c)
         for siblings in by_parent.values():siblings.sort(key=lambda c:(c['sort_order'],c['name'].casefold()))
-        memo={}
+
+        @cache
+        def direct_chats(cid):
+            return self.store.collection_chats(cid, include_descendants=False)
+
+        @cache
         def subtree_matches(cid):
-            if cid in memo:return memo[cid]
-            c=next((x for x in collections if x['id']==cid),None)
-            chats=self.store.collection_chats(cid,False) if c else []
-            memo[cid]=bool(c and (query in c['name'].casefold() or any(query in r['title'].casefold() for r in chats) or any(subtree_matches(x['id']) for x in by_parent.get(cid,[]))))
-            return memo[cid]
+            return (query in by_id[cid]["name"].casefold()
+                    or any(query in chat["title"].casefold() for chat in direct_chats(cid))
+                    or any(subtree_matches(child["id"]) for child in by_parent.get(cid, ())))
+
         def append_children(parent_id,parent_item=None):
             for c in by_parent.get(parent_id,[]):
-                if query and not subtree_matches(c['id']):continue
+                cid = c["id"]
+                if query and not subtree_matches(cid):continue
+                chats = direct_chats(cid)
+                child_count = len(by_parent.get(cid, ())) + len(chats)
                 custom_icon=c["icon"] if c["icon"]!="📁" else ""
-                label=f"{c['name']}  ({c['chat_count']})"
+                label = f"{c['name']} ({child_count})"
                 item=QTreeWidgetItem([f"{custom_icon}  {label}" if custom_icon else label]);item.setData(0,TREE_ICON_ROLE,None if custom_icon else "folders");item.setData(0,Qt.UserRole,c['id']);item.setData(0,TREE_NODE_KIND_ROLE,"collection");item.setForeground(0,QColor(c['color']));self._tree_items[c['id']]=item
                 if parent_item is None:self.tree.addTopLevelItem(item)
                 else:parent_item.addChild(item)
                 if ("collection",c['id'],None) in selected:
                     item.setSelected(True)
                     self.tree.setCurrentItem(item,0,QItemSelectionModel.NoUpdate)
-                for chat in self.store.collection_chats(c['id'],False):
+                for chat in chats:
                     if query and query not in chat['title'].casefold():continue
                     chat_item=QTreeWidgetItem([f"{chat['title']}  ·  {chat['kind']}"]);chat_item.setData(0,TREE_ICON_ROLE,"person" if chat['kind']=="Kişi" else "group" if chat['kind'] in ("Grup","Kanal") else "chats");chat_item.setData(0,Qt.UserRole,chat['peer_id']);chat_item.setData(0,TREE_NODE_KIND_ROLE,"chat");chat_item.setData(0,TREE_OWNER_COLLECTION_ROLE,c['id']);chat_item.setToolTip(0,chat['title']);item.addChild(chat_item)
                     if ("chat",chat['peer_id'],c['id']) in selected:

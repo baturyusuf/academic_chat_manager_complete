@@ -33,6 +33,37 @@ def window(qapp, monkeypatch, tmp_path):
     window.close()
 
 
+def test_folder_badges_count_only_direct_children(window):
+    store = window.store
+    root = store.create_collection("RUDIC")
+    license_folder = store.create_collection("Lisans", root)
+    store.create_collection("Lisansüstü", root)
+    store.create_collection("Mezun", root)
+    department = store.create_collection("Bilgisayar Mühendisliği", license_folder)
+    store.create_collection("Bilgisayar Bilimleri", license_folder)
+    store.create_collection("Yapay Zekâ", license_folder)
+    store.create_collection("Yapay Zekâ (İngilizce)", license_folder)
+    store.create_collection("Alt klasör", department)
+    store.upsert_chats([chat(-5, "Hazırlık grubu"), {**chat(6, "Ayşe"), "kind": "Kişi"}])
+    store.add_chats_to_collection(department, [-5, 6])
+    window.refresh_tree()
+
+    assert window._tree_items[root].text(0) == "RUDIC (3)"
+    assert window._tree_items[license_folder].text(0) == "Lisans (4)"
+    assert window._tree_items[department].text(0) == "Bilgisayar Mühendisliği (3)"
+
+    window.collection_search.setText("Hazırlık grubu")
+    assert window._tree_items[license_folder].childCount() == 1
+    assert window._tree_items[license_folder].text(0) == "Lisans (4)"
+    assert window._tree_items[department].text(0) == "Bilgisayar Mühendisliği (3)"
+
+    window.collection_search.clear()
+    window._set_hidden_ids([6], True)
+    assert window._tree_items[department].text(0) == "Bilgisayar Mühendisliği (2)"
+    window._set_hidden_ids([6], False)
+    assert window._tree_items[department].text(0) == "Bilgisayar Mühendisliği (3)"
+
+
 async def test_clicking_quote_loads_missing_history_and_returns_to_recent_messages(window):
     window.store.upsert_chats([chat(-5, "Grup")])
     window.selected_peer = -5

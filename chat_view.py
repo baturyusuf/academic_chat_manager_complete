@@ -161,7 +161,7 @@ class ChatView:
         if notifications is not None and chosen==notifications:
             self._open_chat_notification_settings(peers[0])
             return
-        if chosen==hide:self.store.set_hidden(peers,True);self.refresh_chats()
+        if chosen==hide:self._set_hidden_ids(peers, True)
         elif chosen==add:
             cs=self.store.collections();names=[" › ".join(self.store.collection_path(c['id'])) for c in cs]
             if not cs:QMessageBox.information(self,"Klasör yok","Önce Klasörler sekmesinden bir klasör oluşturun.");return
@@ -706,13 +706,16 @@ class ChatView:
             i=QListWidgetItem(("◌  " if r['hidden'] else "●  ")+r['title']);i.setData(Qt.UserRole,r['peer_id']);self.visibility_list.addItem(i)
 
     def _set_hidden_from_chatlist(self,hidden):
-        peers=[int(i.data(Qt.UserRole)) for i in self.chat_list.selectedItems()];self.store.set_hidden(peers,hidden);self.refresh_chats();self.refresh_hidden()
+        self._set_hidden_ids([item.data(Qt.UserRole) for item in self.chat_list.selectedItems()], hidden)
 
     def _set_hidden_ids(self,peers,hidden):
-        self.store.set_hidden([int(p) for p in peers if p is not None],hidden);self.refresh_chats();self.refresh_hidden()
+        self.store.set_hidden([int(peer) for peer in peers if peer is not None], hidden)
+        self.refresh_chats()
+        self.refresh_hidden()
+        self.refresh_tree()
 
     def _unhide_selected(self):
-        peers=[int(i.data(Qt.UserRole)) for i in self.visibility_list.selectedItems()];self.store.set_hidden(peers,False);self.refresh_hidden();self.refresh_chats()
+        self._set_hidden_ids([item.data(Qt.UserRole) for item in self.visibility_list.selectedItems()], False)
 
     def _on_live_message(self,row):
         self._add_reply_metadata(row["peer_id"], [row])
